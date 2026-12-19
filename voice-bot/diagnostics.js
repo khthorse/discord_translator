@@ -1,8 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 
 const LIMIT = 2 * 1024 * 1024;
-const numeric = ['durationMs','totalDurationMs','queueWaitMs','waiting','active','limit','pending','bytes','translationCount','runningJobs','pendingJobs','waitingJobs','outputPending','discordPending'];
+const numeric = ['durationMs','totalDurationMs','queueWaitMs','waiting','active','limit','pending','bytes','translationCount','runningJobs','pendingJobs','waitingJobs','outputPending','discordPending','systemCpuPercent','availableMemoryBytes','totalMemoryBytes','botRssBytes','botCpuPercent','systemUptimeSeconds'];
 const timingKeys = ['queueMs','sttMs','correctionMs','translationMs','totalMs'];
 export function createDiagnosticLog(dataDir) {
   const dir = path.join(dataDir, 'diagnostics');
@@ -45,5 +46,31 @@ export function createDiagnosticLog(dataDir) {
     }
     return Buffer.from(lines.join('\n') + (lines.length ? '\n' : ''));
   }
-  return { record, exportRecent };
+  let lastCpu = os.cpus().reduce((a,c) => ({idle:a.idle+c.times.idle,total:a.total+Object.values(c.times).reduce((x,y)=>x+y,0)}),{idle:0,total:0});
+  let lastProcess = process.cpuUsage();
+  let lastTime = process.hrtime.bigint();
+  function sample(guildIds, sessionFor) {
+    const cpu = os.cpus().reduce((a,c) => ({idle:a.idle+c.times.idle,total:a.total+Object.values(c.times).reduce((x,y)=>x+y,0)}),{idle:0,total:0});
+    const now = process.hrtime.bigint();
+    const proc = process.cpuUsage();
+    const elapsed = Number(now-lastTime)/1000;
+    const total = cpu.total-lastCpu.total;
+    let available = os.freemem();
+    try {
+      const match = fs.readFileSync('/proc/meminfo','utf8').match(/^MemAvailable:\s+(\d+)\s+kB/m);
+      if (match) available = Number(match[1])*1024;
+    } catch {}
+    const fields = {
+      systemCpuPercent: total > 0 ? Math.round(1000*(1-(cpu.idle-lastCpu.idle)/total))/10 : 0,
+      botCpuPercent: elapsed > 0 ? Math.round(1000*(proc.user+proc.system-lastProcess.user-lastProcess.system)/elapsed)/10 : 0,
+      availableMemoryBytes: available, totalMemoryBytes: os.totalmem(),
+      botRssBytes: process.memoryUsage().rss, systemUptimeSeconds: os.uptime(),
+    };
+    lastCpu=cpu; lastProcess=proc; lastTime=now;
+    for (const guildId of guildIds) {
+      const session=sessionFor(guildId);
+      record('resource_sample',{...fields,guildId,active:session?.active.size||0,runningJobs:session?.runningJobs||0,pendingJobs:session?.pendingJobs||0,waitingJobs:session?.workQueue.length||0,outputPending:session?.outputPending||0,discordPending:session?.discordPending||0});
+    }
+  }
+  return { record, exportRecent, sample };
 }
