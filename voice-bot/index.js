@@ -27,6 +27,7 @@ import {
 } from '@discordjs/voice';
 import prism from 'prism-media';
 import { pcmToWav } from './wav.js';
+import { createDiagnosticLog } from './diagnostics.js';
 import { broadcastOverlayMessage, setOverlayLanguages, startOverlayRelay, stopOverlayRelay } from './overlay-relay.js';
 import { handleTranslateInteraction } from './text-translation.js';
 
@@ -74,9 +75,11 @@ const audioTestSpeakerIds = new Set(AUDIO_TEST_SPEAKER_IDS.split(',').map(id => 
 
 const dataDir = process.env.DATA_DIR || fileURLToPath(new URL('.', import.meta.url));
 fs.mkdirSync(dataDir, { recursive: true });
+const diagnostics = createDiagnosticLog(dataDir);
 const audioTestLogDir = path.join(dataDir, 'audio-test-logs');
 
 function logEvent(event, fields = {}) {
+  diagnostics.record(event, fields);
   const line = JSON.stringify({
     timestamp: new Date().toISOString(),
     event,
@@ -103,6 +106,7 @@ if (recordWav) fs.mkdirSync(path.join(dataDir, 'recordings'), { recursive: true 
 
 /** @type {Map<string, {connection: import('@discordjs/voice').VoiceConnection, guild: import('discord.js').Guild, active: Set<string>, queue: Promise<void>}>} */
 const sessions = new Map();
+setInterval(() => diagnostics.sample(client.guilds.cache.keys(), id => sessions.get(id)), 5000).unref();
 
 // ---------------------------------------------------------- file storage ---
 
@@ -677,6 +681,21 @@ client.on(Events.InteractionCreate, async (interaction) => {
       return interaction.update({ content: selected.length ? `Setup complete. Your expected spoken languages are: **${selected.map(languageDisplayName).join(', ')}**.` : 'Setup complete. You are using automatic language detection.', components: [] });
     }
     if (!interaction.isChatInputCommand()) return;
+    if (interaction.commandName === 'logs') {
+      if (!await requireManageServer(interaction)) return;
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+      const hours = interaction.options.getInteger('hours') ?? 24;
+      const session = sessions.get(interaction.guildId);
+      if (session) diagnostics.record('diagnostic_snapshot', {
+        guildId: interaction.guildId, active: session.active.size,
+        runningJobs: session.runningJobs, pendingJobs: session.pendingJobs,
+        waitingJobs: session.workQueue.length, outputPending: session.outputPending,
+        discordPending: session.discordPending, discordDeliveryBlocked: session.discordDeliveryBlocked,
+      });
+      const attachment = diagnostics.exportRecent(interaction.guildId, hours);
+      if (!attachment.length) return interaction.editReply('No diagnostic events in the requested period.');
+      return interaction.editReply({ content: 'Recent diagnostic events (up to '+hours+' hours, limited by log rotation). No conversation text or audio included.', files: [{ attachment, name: 'wookie-diagnostics-'+new Date().toISOString().replace(/[:.]/g,'-')+'.jsonl' }] });
+    }
 
     if (interaction.commandName === 'setup') {
       if (!await requireManageServer(interaction)) return;
@@ -794,6 +813,7 @@ async function createVoiceSession(guild, voiceChannel, { testRunId = null, testS
   sessions.set(guild.id, session);
 
   connection.on(VoiceConnectionStatus.Disconnected, async () => {
+    logEvent('voice_disconnected', { guildId: guild.id, runId: testRunId });
     try {
       await Promise.race([
         entersState(connection, VoiceConnectionStatus.Signalling, 5_000),
@@ -805,6 +825,7 @@ async function createVoiceSession(guild, voiceChannel, { testRunId = null, testS
   });
 
   connection.on(VoiceConnectionStatus.Destroyed, () => {
+    logEvent('voice_session_stopped', { guildId: guild.id, runId: testRunId });
     if (sessions.get(guild.id) === session) sessions.delete(guild.id);
   });
 
