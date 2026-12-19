@@ -198,7 +198,13 @@ function saveUserLanguagePreferences(guildId, userId, languages) {
 }
 
 function languageDisplayName(code) {
-  return new Intl.DisplayNames(['en'], { type: 'language' }).of(code) || code;
+  if (typeof code !== 'string' || !code.trim()) return 'Unknown language';
+  try {
+    return new Intl.DisplayNames(['en'], { type: 'language' }).of(code) || code;
+  } catch (error) {
+    if (error instanceof RangeError) return code;
+    throw error;
+  }
 }
 
 const SETUP_LANGUAGE_CODES = ['en', 'es', 'no', 'nn', 'sv', 'da', 'fi', 'de', 'fr', 'it', 'pt', 'nl', 'pl', 'ru', 'uk', 'tr', 'ar', 'ja', 'ko', 'zh'];
