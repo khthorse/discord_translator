@@ -25,6 +25,7 @@ import {
 } from '@discordjs/voice';
 import prism from 'prism-media';
 import { pcmToWav } from './wav.js';
+import { createDiagnosticLog } from './diagnostics.js';
 import { broadcastOverlayMessage, setOverlayLanguages, startOverlayRelay, stopOverlayRelay } from './overlay-relay.js';
 import { handleTranslateInteraction } from './text-translation.js';
 
@@ -67,6 +68,7 @@ const maxConcurrentUtterances = Math.max(1, Number(MAX_CONCURRENT_UTTERANCES) ||
 
 const dataDir = process.env.DATA_DIR || fileURLToPath(new URL('.', import.meta.url));
 fs.mkdirSync(dataDir, { recursive: true });
+const diagnostics = createDiagnosticLog(dataDir);
 
 const languageChannelsFile = path.join(dataDir, 'language-channels.json');
 const guildLanguagesFile = path.join(dataDir, 'guild-languages.json');
@@ -78,6 +80,7 @@ if (recordWav) fs.mkdirSync(path.join(dataDir, 'recordings'), { recursive: true 
 
 /** @type {Map<string, {connection: import('@discordjs/voice').VoiceConnection, guild: import('discord.js').Guild, active: Set<string>, queue: Promise<void>}>} */
 const sessions = new Map();
+setInterval(() => diagnostics.sample(client.guilds.cache.keys(), id => sessions.get(id)), 5000).unref();
 
 // ---------------------------------------------------------- file storage ---
 
@@ -654,6 +657,21 @@ client.on(Events.InteractionCreate, async (interaction) => {
       return interaction.update({ content: selected.length ? `Setup complete. Your expected spoken languages are: **${selected.map(languageDisplayName).join(', ')}**.` : 'Setup complete. You are using automatic language detection.', components: [] });
     }
     if (!interaction.isChatInputCommand()) return;
+    if (interaction.commandName === 'logs') {
+      if (!await requireManageServer(interaction)) return;
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+      const hours = interaction.options.getInteger('hours') ?? 24;
+      const session = sessions.get(interaction.guildId);
+      if (session) diagnostics.record('diagnostic_snapshot', {
+        guildId: interaction.guildId, active: session.active.size,
+        runningJobs: session.runningJobs, pendingJobs: session.pendingJobs,
+        waitingJobs: session.workQueue.length, outputPending: session.outputPending,
+        discordPending: session.discordPending, discordDeliveryBlocked: session.discordDeliveryBlocked,
+      });
+      const attachment = diagnostics.exportRecent(interaction.guildId, hours);
+      if (!attachment.length) return interaction.editReply('No diagnostic events in the requested period.');
+      return interaction.editReply({ content: 'Recent diagnostic events (up to '+hours+' hours, limited by log rotation). No conversation text or audio included.', files: [{ attachment, name: 'wookie-diagnostics-'+new Date().toISOString().replace(/[:.]/g,'-')+'.jsonl' }] });
+    }
 
     if (interaction.commandName === 'setup') {
       if (!await requireManageServer(interaction)) return;
@@ -775,6 +793,7 @@ async function onJoin(interaction) {
   sessions.set(interaction.guildId, session);
 
   connection.on(VoiceConnectionStatus.Disconnected, async () => {
+    diagnostics.record('voice_disconnected', {guildId: interaction.guildId});
     try {
       await Promise.race([
         entersState(connection, VoiceConnectionStatus.Signalling, 5_000),
@@ -786,12 +805,14 @@ async function onJoin(interaction) {
   });
 
   connection.on(VoiceConnectionStatus.Destroyed, () => {
+    diagnostics.record('voice_session_stopped', {guildId: interaction.guildId});
     if (sessions.get(interaction.guildId) === session) {
       sessions.delete(interaction.guildId);
     }
   });
 
   startListening(session);
+  diagnostics.record('voice_session_started', {guildId: interaction.guildId});
 
   const settings = getGuildSettings(interaction.guildId);
   const liveStatus = settings.liveChannelId
@@ -1270,6 +1291,7 @@ function startListening(session) {
       session.lastStartedSpeakerId = userId;
 
       await captureUtterance(receiver, userId, (pcm) => {
+        diagnostics.record('audio_segment_captured', {guildId: session.guild.id, durationMs: Math.round(pcm.length / BYTES_PER_MS), bytes: pcm.length});
         enqueueUtterance(session, userId, pcm, capture.turn);
       });
     } catch (err) {
@@ -1348,6 +1370,7 @@ function drainSessionQueue(session) {
   ) {
     const item = session.workQueue.shift();
     const queueWaitMs = Date.now() - item.queuedAt;
+    diagnostics.record('utterance_queue_wait', {guildId: session.guild.id, queueWaitMs});
     session.runningJobs++;
 
     if (queueWaitMs >= 250) {
@@ -1478,6 +1501,8 @@ function captureUtterance(receiver, userId, onSegment) {
 // ------------------------------------------------------------- the work ----
 
 async function handleUtterance(session, userId, pcm, turn, previousOutput, releaseOutput) {
+  const started = Date.now();
+  diagnostics.record('utterance_processing_started', {guildId: session.guild.id, durationMs: Math.round(pcm.length / BYTES_PER_MS)});
   try {
     const durationMs = pcm.length / BYTES_PER_MS;
     if (durationMs < minMs) return;
@@ -1515,12 +1540,14 @@ async function handleUtterance(session, userId, pcm, turn, previousOutput, relea
 
       if (!res.ok) throw new Error(`service answered HTTP ${res.status}`);
       result = await res.json();
+      diagnostics.record('processing_service_completed', {guildId: session.guild.id, durationMs: Date.now()-started, sourceLanguage: result.language, translationCount: Object.keys(result.translations || {}).length, hasOriginal: Boolean(result.original), timings: result.timings});
       // All segments emitted from the same captured speech turn share this
       // language decision. A fresh turn object resets the hint automatically.
       if (!turn.detectedLanguage && result.language) {
         turn.detectedLanguage = result.language;
       }
     } catch (err) {
+      diagnostics.record('processing_service_failed', {guildId: session.guild.id, error: true});
       console.error('Could not reach the Python service:', err.message);
       return;
     }
@@ -1638,6 +1665,7 @@ async function handleUtterance(session, userId, pcm, turn, previousOutput, relea
     }
   } finally {
     // Failed or empty requests must not block later chunks in the output queue.
+    diagnostics.record('utterance_processing_finished', {guildId: session.guild.id, totalDurationMs: Date.now()-started});
     releaseOutput();
   }
 }
