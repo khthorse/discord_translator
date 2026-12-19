@@ -68,6 +68,11 @@ WHISPER_MODEL = os.getenv("WHISPER_MODEL", "large-v3-turbo")
 WHISPER_DEVICE = os.getenv("WHISPER_DEVICE", "cuda")
 WHISPER_COMPUTE = os.getenv("WHISPER_COMPUTE", "float16")
 WHISPER_BEAM_SIZE = max(1, int(os.getenv("WHISPER_BEAM_SIZE", "1")))
+MAX_CONCURRENT_TRANSCRIPTIONS = max(
+    1, int(os.getenv("MAX_CONCURRENT_TRANSCRIPTIONS", "2"))
+)
+WHISPER_CPU_THREADS = max(0, int(os.getenv("WHISPER_CPU_THREADS", "0")))
+WHISPER_NUM_WORKERS = MAX_CONCURRENT_TRANSCRIPTIONS
 HOST = os.getenv("SERVICE_HOST", "127.0.0.1")
 PORT = int(os.getenv("SERVICE_PORT", "8000"))
 
@@ -80,17 +85,17 @@ model = WhisperModel(
     WHISPER_MODEL,
     device=WHISPER_DEVICE,
     compute_type=WHISPER_COMPUTE,
-    cpu_threads=max(0, int(os.getenv('WHISPER_CPU_THREADS', '0'))),
+    cpu_threads=WHISPER_CPU_THREADS,
+    num_workers=WHISPER_NUM_WORKERS,
 )
+
+print(f"Whisper workers: {WHISPER_NUM_WORKERS}, CPU threads per worker: {WHISPER_CPU_THREADS}", flush=True)
 
 translator = build_translator(os.getenv("TRANSLATOR", "none"))
 print(f"Translator: {type(translator).__name__}")
 
 # Keep a small, configurable number of Whisper jobs active at once.
 # CTranslate2 supports concurrent calls; start conservatively to avoid GPU contention.
-MAX_CONCURRENT_TRANSCRIPTIONS = max(
-    1, int(os.getenv("MAX_CONCURRENT_TRANSCRIPTIONS", "2"))
-)
 transcription_slots = threading.BoundedSemaphore(MAX_CONCURRENT_TRANSCRIPTIONS)
 
 # Translate different target languages in parallel, but cap the number of
@@ -396,6 +401,8 @@ def health():
         "beam_size": WHISPER_BEAM_SIZE,
         "translator": type(translator).__name__,
         "max_concurrent_transcriptions": MAX_CONCURRENT_TRANSCRIPTIONS,
+        "whisper_num_workers": WHISPER_NUM_WORKERS,
+        "whisper_cpu_threads": WHISPER_CPU_THREADS,
         "max_concurrent_translations": MAX_CONCURRENT_TRANSLATIONS,
     }
 
