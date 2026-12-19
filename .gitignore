@@ -328,3 +328,9 @@ $RECYCLE.BIN/
 *.lnk
 
 # End of https://www.toptal.com/developers/gitignore/api/linux,windows,python,java,visualstudiocode,macos,venv
+
+# Local test credentials, recordings and output
+.env.test
+.env.runner
+audio-tests/fixtures/
+audio-tests/results/
