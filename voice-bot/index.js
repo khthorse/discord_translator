@@ -1,6 +1,8 @@
 
 import './env.js';
 import fs from 'node:fs';
+import { createServer } from 'node:http';
+import { timingSafeEqual } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -42,6 +44,10 @@ const {
   SHOW_ORIGINAL = 'true',
   RECORD_WAV = 'false',
   MESSAGE_DELETE_SECONDS = '300',
+  AUDIO_TEST_CONTROL_ENABLED = 'false',
+  AUDIO_TEST_CONTROL_PORT = '8766',
+  AUDIO_TEST_CONTROL_TOKEN = '',
+  AUDIO_TEST_SPEAKER_IDS = '',
 } = process.env;
 
 if (!DISCORD_TOKEN) {
@@ -64,9 +70,28 @@ const showOriginal = SHOW_ORIGINAL === 'true';
 const recordWav = RECORD_WAV === 'true';
 const messageDeleteSeconds = Math.max(0, Number(MESSAGE_DELETE_SECONDS) || 0);
 const maxConcurrentUtterances = Math.max(1, Number(MAX_CONCURRENT_UTTERANCES) || 3);
+const audioTestSpeakerIds = new Set(AUDIO_TEST_SPEAKER_IDS.split(',').map(id => id.trim()).filter(Boolean));
 
 const dataDir = process.env.DATA_DIR || fileURLToPath(new URL('.', import.meta.url));
 fs.mkdirSync(dataDir, { recursive: true });
+const audioTestLogDir = path.join(dataDir, 'audio-test-logs');
+
+function logEvent(event, fields = {}) {
+  const line = JSON.stringify({
+    timestamp: new Date().toISOString(),
+    event,
+    ...fields,
+  });
+  console.log(line);
+  if (fields.runId) {
+    try {
+      fs.mkdirSync(audioTestLogDir, { recursive: true });
+      fs.appendFileSync(path.join(audioTestLogDir, `${fields.runId}.jsonl`), `${line}\n`);
+    } catch (error) {
+      console.error('Could not write audio test event log:', error.message);
+    }
+  }
+}
 
 const languageChannelsFile = path.join(dataDir, 'language-channels.json');
 const guildLanguagesFile = path.join(dataDir, 'guild-languages.json');
@@ -122,7 +147,7 @@ function refreshOverlayLanguages() {
   }
   setOverlayLanguages([...languages].map(code => ({
     code,
-    name: new Intl.DisplayNames(['en'], { type: 'language' }).of(code) || code.toUpperCase(),
+    name: languageDisplayName(code).toUpperCase(),
     flag: languageFlag(code),
   })));
 }
@@ -198,12 +223,10 @@ function saveUserLanguagePreferences(guildId, userId, languages) {
 }
 
 function languageDisplayName(code) {
-  if (typeof code !== 'string' || !code.trim()) return 'Unknown language';
   try {
-    return new Intl.DisplayNames(['en'], { type: 'language' }).of(code) || code;
-  } catch (error) {
-    if (error instanceof RangeError) return code;
-    throw error;
+    return new Intl.DisplayNames(['en'], { type: 'language' }).of(code) || String(code);
+  } catch {
+    return String(code);
   }
 }
 
@@ -727,25 +750,15 @@ async function requireManageServer(interaction) {
 
 // ----------------------------------------------------------- join / leave ---
 
-async function onJoin(interaction) {
-  const voiceChannel = interaction.member?.voice?.channel;
-
-  if (!voiceChannel) {
-    return interaction.reply({
-      content: 'Join a voice channel first, then run /join again.',
-      flags: MessageFlags.Ephemeral,
-    });
-  }
-
-  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-
-  // Replace any existing session in this server.
-  sessions.get(interaction.guildId)?.connection.destroy();
+async function createVoiceSession(guild, voiceChannel, { testRunId = null, testSpeakerLanguages = {} } = {}) {
+  // This project runs tests exclusively; a new test join replaces the current
+  // voice connection for this guild. It deliberately does not run /leave cleanup.
+  sessions.get(guild.id)?.connection.destroy();
 
   const connection = joinVoiceChannel({
     channelId: voiceChannel.id,
-    guildId: voiceChannel.guild.id,
-    adapterCreator: voiceChannel.guild.voiceAdapterCreator,
+    guildId: guild.id,
+    adapterCreator: guild.voiceAdapterCreator,
     selfDeaf: false,
     selfMute: true,
   });
@@ -754,12 +767,14 @@ async function onJoin(interaction) {
     await entersState(connection, VoiceConnectionStatus.Ready, 20_000);
   } catch {
     connection.destroy();
-    return interaction.editReply('Could not connect to the voice channel in time.');
+    throw new Error('Could not connect to the voice channel in time.');
   }
 
   const session = {
     connection,
-    guild: interaction.guild,
+    guild,
+    testRunId,
+    testSpeakerLanguages: new Map(Object.entries(testSpeakerLanguages)),
     active: new Set(),
     speakerQueues: new Map(),
     workQueue: [],
@@ -772,7 +787,7 @@ async function onJoin(interaction) {
     activeCaptureBySpeaker: new Map(),
   };
 
-  sessions.set(interaction.guildId, session);
+  sessions.set(guild.id, session);
 
   connection.on(VoiceConnectionStatus.Disconnected, async () => {
     try {
@@ -786,12 +801,31 @@ async function onJoin(interaction) {
   });
 
   connection.on(VoiceConnectionStatus.Destroyed, () => {
-    if (sessions.get(interaction.guildId) === session) {
-      sessions.delete(interaction.guildId);
-    }
+    if (sessions.get(guild.id) === session) sessions.delete(guild.id);
   });
 
   startListening(session);
+  logEvent('voice_session_started', {
+    runId: testRunId,
+    guildId: guild.id,
+    channelId: voiceChannel.id,
+    channelName: voiceChannel.name,
+  });
+  return session;
+}
+
+async function onJoin(interaction) {
+  const voiceChannel = interaction.member?.voice?.channel;
+
+  if (!voiceChannel) {
+    return interaction.reply({
+      content: 'Join a voice channel first, then run /join again.',
+      flags: MessageFlags.Ephemeral,
+    });
+  }
+
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+  await createVoiceSession(interaction.guild, voiceChannel);
 
   const settings = getGuildSettings(interaction.guildId);
   const liveStatus = settings.liveChannelId
@@ -1254,7 +1288,8 @@ function startListening(session) {
       // Discord bot accounts (music bots, moderation bots, etc.) should never
       // enter speech recognition or translation.
       const member = await session.guild.members.fetch(userId).catch(() => null);
-      if (member?.user?.bot) return;
+      if (session.testRunId && (!member?.user?.bot || !audioTestSpeakerIds.has(userId))) return;
+      if (member?.user?.bot && !session.testRunId) return;
 
       // Each capture owns its current turn. If the speaker resumes after an
       // interruption, the active capture's turn is replaced explicitly.
@@ -1270,6 +1305,14 @@ function startListening(session) {
       session.lastStartedSpeakerId = userId;
 
       await captureUtterance(receiver, userId, (pcm) => {
+        const durationMs = pcm.length / BYTES_PER_MS;
+        logEvent('audio_segment_captured', {
+          runId: session.testRunId,
+          guildId: session.guild.id,
+          speakerId: userId,
+          durationMs: Math.round(durationMs),
+          bytes: pcm.length,
+        });
         enqueueUtterance(session, userId, pcm, capture.turn);
       });
     } catch (err) {
@@ -1332,11 +1375,14 @@ function runWithSessionLimit(session, job) {
     drainSessionQueue(session);
 
     if (shouldLogQueue) {
-      console.log(
-        `[QUEUE] ${session.workQueue.length} waiting; ` +
-        `${session.runningJobs}/${session.maxConcurrentJobs} active; ` +
-        `${session.pendingJobs} total.`,
-      );
+      logEvent('utterance_queue_state', {
+        runId: session.testRunId,
+        guildId: session.guild.id,
+        waiting: session.workQueue.length,
+        active: session.runningJobs,
+        limit: session.maxConcurrentJobs,
+        pending: session.pendingJobs,
+      });
     }
   });
 }
@@ -1351,7 +1397,11 @@ function drainSessionQueue(session) {
     session.runningJobs++;
 
     if (queueWaitMs >= 250) {
-      console.log(`[QUEUE] Waited ${queueWaitMs}ms before processing an utterance.`);
+      logEvent('utterance_queue_wait', {
+        runId: session.testRunId,
+        guildId: session.guild.id,
+        queueWaitMs,
+      });
     }
 
     Promise.resolve()
@@ -1478,8 +1528,15 @@ function captureUtterance(receiver, userId, onSegment) {
 // ------------------------------------------------------------- the work ----
 
 async function handleUtterance(session, userId, pcm, turn, previousOutput, releaseOutput) {
+  const utteranceStartedAt = Date.now();
   try {
     const durationMs = pcm.length / BYTES_PER_MS;
+    logEvent('utterance_processing_started', {
+      runId: session.testRunId,
+      guildId: session.guild.id,
+      speakerId: userId,
+      durationMs: Math.round(durationMs),
+    });
     if (durationMs < minMs) return;
 
     const member = await session.guild.members.fetch(userId).catch(() => null);
@@ -1496,16 +1553,21 @@ async function handleUtterance(session, userId, pcm, turn, previousOutput, relea
     let result;
 
     try {
+      const testLanguagesConfigured = session.testSpeakerLanguages.has(userId);
+      const expectedLanguages = testLanguagesConfigured
+        ? session.testSpeakerLanguages.get(userId)
+        : getUserLanguagePreferences(session.guild.id, userId);
       const params = new URLSearchParams({
         speaker: userId,
         candidates: settings.inputLanguages.join(','),
-        expected_languages: getUserLanguagePreferences(session.guild.id, userId)
-          .filter(language => settings.inputLanguages.includes(language)).join(','),
+        expected_languages: expectedLanguages.join(','),
+        user_preferences_set: expectedLanguages.length > 0 ? 'true' : 'false',
         language_hint: turn.detectedLanguage || '',
         targets: settings.targetLanguages.join(','),
         translate: settings.targetLanguages.length > 0 ? 'true' : 'false',
       });
 
+      const serviceStartedAt = Date.now();
       const res = await fetch(`${SERVICE_URL}/process?${params}`, {
         method: 'POST',
         headers: { 'Content-Type': 'audio/wav' },
@@ -1515,17 +1577,41 @@ async function handleUtterance(session, userId, pcm, turn, previousOutput, relea
 
       if (!res.ok) throw new Error(`service answered HTTP ${res.status}`);
       result = await res.json();
+      logEvent('processing_service_completed', {
+        runId: session.testRunId,
+        guildId: session.guild.id,
+        speakerId: userId,
+        durationMs: Date.now() - serviceStartedAt,
+        sourceLanguage: result.language || null,
+        translationCount: Object.keys(result.translations || {}).length,
+        hasOriginal: Boolean(result.original),
+        timings: result.timings || null,
+      });
       // All segments emitted from the same captured speech turn share this
       // language decision. A fresh turn object resets the hint automatically.
       if (!turn.detectedLanguage && result.language) {
         turn.detectedLanguage = result.language;
       }
     } catch (err) {
+      logEvent('processing_service_failed', {
+        runId: session.testRunId,
+        guildId: session.guild.id,
+        speakerId: userId,
+        error: String(err.message || 'unknown error').slice(0, 300),
+      });
       console.error('Could not reach the Python service:', err.message);
       return;
     }
 
-    if (!result.original) return;
+    if (!result.original) {
+      logEvent('utterance_empty_result', {
+        runId: session.testRunId,
+        guildId: session.guild.id,
+        speakerId: userId,
+        totalDurationMs: Date.now() - utteranceStartedAt,
+      });
+      return;
+    }
 
     // Only publication waits for earlier captured chunks. Speech recognition
     // and translation requests still run concurrently.
@@ -1637,10 +1723,140 @@ async function handleUtterance(session, userId, pcm, turn, previousOutput, relea
       }
     }
   } finally {
+    logEvent('utterance_processing_finished', {
+      runId: session.testRunId,
+      guildId: session.guild.id,
+      speakerId: userId,
+      totalDurationMs: Date.now() - utteranceStartedAt,
+    });
     // Failed or empty requests must not block later chunks in the output queue.
     releaseOutput();
   }
 }
+// ------------------------------------------------------ audio test control ---
+
+function startAudioTestControl() {
+  if (AUDIO_TEST_CONTROL_ENABLED !== 'true') return;
+  const controlPort = Number(AUDIO_TEST_CONTROL_PORT);
+  if (!Number.isInteger(controlPort) || controlPort < 1024 || controlPort > 65535) {
+    throw new Error('AUDIO_TEST_CONTROL_PORT must be an integer between 1024 and 65535.');
+  }
+  if (!AUDIO_TEST_CONTROL_TOKEN || AUDIO_TEST_CONTROL_TOKEN.length < 32) {
+    throw new Error('AUDIO_TEST_CONTROL_TOKEN must be set to a value of at least 32 characters when audio test control is enabled.');
+  }
+
+  const expectedToken = Buffer.from(AUDIO_TEST_CONTROL_TOKEN);
+  const server = createServer(async (req, res) => {
+    const send = (status, payload) => {
+      res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+      res.end(JSON.stringify(payload));
+    };
+
+    const supplied = Buffer.from(String(req.headers.authorization || '').replace(/^Bearer\s+/i, ''));
+    if (supplied.length !== expectedToken.length || !timingSafeEqual(supplied, expectedToken)) {
+      return send(401, { error: 'Unauthorized' });
+    }
+
+    if (req.method !== 'POST' || !['/join', '/leave', '/status'].includes(req.url)) {
+      return send(404, { error: 'Not found' });
+    }
+
+    let raw = '';
+    try {
+      for await (const chunk of req) {
+        raw += chunk;
+        if (raw.length > 8192) return send(413, { error: 'Request too large' });
+      }
+      const body = raw ? JSON.parse(raw) : {};
+
+      if (!client.isReady()) return send(503, { error: 'Discord client is not ready' });
+      const guildId = String(body.guildId || '');
+      if (!/^\d{17,20}$/.test(guildId)) return send(400, { error: 'A valid guildId is required' });
+
+      if (guildId !== process.env.AUDIO_TEST_GUILD_ID) return send(403, { error: 'Guild not allowed' });
+      if (req.url === '/status') {
+        const session = sessions.get(guildId);
+        return send(200, session ? {
+          ok: true,
+          joined: true,
+          runId: session.testRunId,
+          activeSpeakers: session.active.size,
+          queuedSpeakers: session.speakerQueues.size,
+          pendingJobs: session.pendingJobs,
+          runningJobs: session.runningJobs,
+          waitingJobs: session.workQueue.length,
+        } : { ok: true, joined: false });
+      }
+
+      if (req.url === '/leave') {
+        const session = sessions.get(guildId);
+        if (!session) return send(200, { ok: true, joined: false, cleanup: null });
+        const runId = session.testRunId;
+        session.connection.destroy();
+        sessions.delete(guildId);
+        const cleanup = await clearBotMessages(session.guild);
+        logEvent('audio_test_session_stopped', {
+          runId,
+          guildId,
+          deletedMessages: cleanup.deletedCount,
+          cleanupErrors: cleanup.errors.length,
+        });
+        return send(200, { ok: true, joined: false, cleanup: {
+          channelsChecked: cleanup.channelsChecked,
+          messagesScanned: cleanup.messagesScanned,
+          deletedCount: cleanup.deletedCount,
+          errors: cleanup.errors.length,
+        } });
+      }
+
+      const channelId = String(body.channelId || '');
+      if (!/^\d{17,20}$/.test(channelId)) return send(400, { error: 'A valid channelId is required' });
+      if (channelId !== process.env.AUDIO_TEST_CHANNEL_ID) return send(403, { error: 'Channel not allowed' });
+      const guild = await client.guilds.fetch(guildId);
+      const channel = await guild.channels.fetch(channelId);
+      if (!channel || ![ChannelType.GuildVoice, ChannelType.GuildStageVoice].includes(channel.type)) {
+        return send(400, { error: 'channelId must identify a voice or stage channel in the selected guild' });
+      }
+
+      const me = guild.members.me || await guild.members.fetchMe();
+      if (!channel.permissionsFor(me)?.has(PermissionFlagsBits.Connect)) {
+        return send(403, { error: 'The translator bot does not have Connect permission in that channel' });
+      }
+
+      const runId = String(body.runId || '');
+      if (!/^[a-zA-Z0-9_-]{1,80}$/.test(runId)) {
+        return send(400, { error: 'A valid runId is required' });
+      }
+      const speakerLanguages = body.speakerLanguages ?? {};
+      if (!speakerLanguages || typeof speakerLanguages !== 'object' || Array.isArray(speakerLanguages)) {
+        return send(400, { error: 'speakerLanguages must be an object keyed by Discord user ID' });
+      }
+      for (const [speakerId, languages] of Object.entries(speakerLanguages)) {
+        if (!/^\d{17,20}$/.test(speakerId) || !audioTestSpeakerIds.has(speakerId)) {
+          return send(403, { error: `Speaker ${speakerId} is not in AUDIO_TEST_SPEAKER_IDS` });
+        }
+        if (!Array.isArray(languages) || languages.length > 20 || languages.some(code => typeof code !== 'string' || !/^[a-z]{2,3}$/.test(code))) {
+          return send(400, { error: `Invalid language list for speaker ${speakerId}` });
+        }
+      }
+      await createVoiceSession(guild, channel, { testRunId: runId, testSpeakerLanguages: speakerLanguages });
+      logEvent('audio_test_session_started', { runId, guildId, channelId, channelName: channel.name });
+      return send(200, { ok: true, joined: true, runId, guildId, channelId, channelName: channel.name });
+    } catch (error) {
+      console.error('[AUDIO TEST CONTROL]', error);
+      return send(500, { error: String(error.message || 'Internal error').slice(0, 300) });
+    }
+  });
+
+  server.listen(controlPort, process.env.AUDIO_TEST_CONTROL_HOST || '127.0.0.1', () => {
+    logEvent('audio_test_control_ready', { host: process.env.AUDIO_TEST_CONTROL_HOST || '127.0.0.1', port: controlPort });
+  });
+  server.on('error', error => console.error('[AUDIO TEST CONTROL] Server error:', error));
+  return server;
+}
+
+const audioTestControlServer = startAudioTestControl();
+
 // -------------------------------------------------------------- shutdown ---
 
 process.on('SIGINT', () => {
@@ -1648,6 +1864,7 @@ process.on('SIGINT', () => {
     session.connection.destroy();
   }
 
+  audioTestControlServer?.close();
   stopOverlayRelay();
   client.destroy();
   process.exit(0);
