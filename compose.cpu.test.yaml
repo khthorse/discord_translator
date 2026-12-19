@@ -49,7 +49,7 @@ services:
       SHOW_ORIGINAL: ${SHOW_ORIGINAL:-true}
       RECORD_WAV: ${RECORD_WAV:-false}
       MESSAGE_DELETE_SECONDS: ${MESSAGE_DELETE_SECONDS:-300}
-      OVERLAY_RELAY_TOKENS: ""
+      OVERLAY_RELAY_TOKENS: ${OVERLAY_RELAY_TOKENS:-}
       AUDIO_TEST_CONTROL_ENABLED: "true"
       AUDIO_TEST_CONTROL_HOST: 0.0.0.0
       AUDIO_TEST_CONTROL_PORT: 8766
@@ -70,6 +70,18 @@ services:
         condition: service_healthy
     networks:
       - backend
+      - edge
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    profiles: [tunnel]
+    restart: "no"
+    command: ["tunnel", "--no-autoupdate", "run"]
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}
+    depends_on:
+      - bot
+    networks:
       - edge
 
 networks:
