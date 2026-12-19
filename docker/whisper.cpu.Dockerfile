@@ -16,7 +16,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 \
 WORKDIR /app
 COPY service/requirements.txt ./requirements.txt
 RUN grep -v '^nvidia-' requirements.txt > requirements-cpu.txt \
-    && pip install --no-cache-dir -r requirements-cpu.txt
+    && pip install --no-cache-dir -r requirements-cpu.txt sentencepiece
 
 COPY --chown=app:app service/ ./
 USER app
