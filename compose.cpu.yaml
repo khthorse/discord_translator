@@ -45,6 +45,7 @@ services:
       start_period: 30s
   ollama-model-init:
     image: ollama/ollama:latest
+    profiles: [translation]
     restart: "no"
     environment:
       OLLAMA_HOST: http://ollama:11434
