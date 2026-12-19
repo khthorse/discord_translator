@@ -782,6 +782,10 @@ async function createVoiceSession(guild, voiceChannel, { testRunId = null, testS
     pendingJobs: 0,
     maxConcurrentJobs: maxConcurrentUtterances,
     outputTail: Promise.resolve(),
+    outputPending: 0,
+    discordTail: Promise.resolve(),
+    discordPending: 0,
+    discordDeliveryBlocked: false,
     lastStartedSpeakerId: null,
     latestTurnBySpeaker: new Map(),
     activeCaptureBySpeaker: new Map(),
@@ -1334,21 +1338,30 @@ function enqueueUtterance(session, userId, pcm, turn) {
 
   const previous = session.speakerQueues.get(userId) ?? Promise.resolve();
 
-  // Reserve output order when audio is captured, not when transcription ends.
-  const previousOutput = session.outputTail;
-  let releaseOutput;
-  session.outputTail = new Promise(resolve => {
-    releaseOutput = resolve;
-  });
-
-  // Keep each speaker's chunks in order while allowing different speakers
-  // to be transcribed concurrently.
+  // Inference never waits for a publication slot. Reserve capture order
+  // independently, so a queued earlier result cannot deadlock the workers.
   const task = previous
     .catch(() => {})
     .then(() => runWithSessionLimit(
       session,
-      () => handleUtterance(session, userId, pcm, turn, previousOutput, releaseOutput),
+      () => handleUtterance(session, userId, pcm, turn),
     ));
+
+  session.outputPending++;
+  session.outputTail = session.outputTail
+    .then(() => task)
+    .then(payload => {
+      if (!payload || sessions.get(session.guild.id) !== session) return;
+      publishOverlay(session, payload);
+      enqueueDiscordDelivery(session, payload);
+    })
+    .catch(error => {
+      logEvent('subtitle_publication_failed', {
+        runId: session.testRunId, guildId: session.guild.id,
+        error: String(error.message || error).slice(0, 300),
+      });
+    })
+    .finally(() => { session.outputPending--; });
 
   session.speakerQueues.set(userId, task);
 
@@ -1527,7 +1540,7 @@ function captureUtterance(receiver, userId, onSegment) {
 
 // ------------------------------------------------------------- the work ----
 
-async function handleUtterance(session, userId, pcm, turn, previousOutput, releaseOutput) {
+async function handleUtterance(session, userId, pcm, turn) {
   const utteranceStartedAt = Date.now();
   try {
     const durationMs = pcm.length / BYTES_PER_MS;
@@ -1539,8 +1552,7 @@ async function handleUtterance(session, userId, pcm, turn, previousOutput, relea
     });
     if (durationMs < minMs) return;
 
-    const member = await session.guild.members.fetch(userId).catch(() => null);
-    const name = member?.displayName ?? 'Unknown';
+    const name = session.guild.members.cache.get(userId)?.displayName ?? userId;
     const wav = pcmToWav(pcm, SAMPLE_RATE, CHANNELS);
 
     if (recordWav) {
@@ -1613,70 +1625,120 @@ async function handleUtterance(session, userId, pcm, turn, previousOutput, relea
       return;
     }
 
-    // Only publication waits for earlier captured chunks. Speech recognition
-    // and translation requests still run concurrently.
-    await previousOutput;
+    return { userId, name, turn, settings, result };
+  } finally {
+    logEvent('utterance_processing_finished', {
+      runId: session.testRunId,
+      guildId: session.guild.id,
+      speakerId: userId,
+      totalDurationMs: Date.now() - utteranceStartedAt,
+    });
+  }
+}
 
+function publishOverlay(session, { userId, name, settings, result }) {
+  const started = Date.now();
+  const publish = (language, content) => {
+    if (!language || !content) return;
+    broadcastOverlayMessage({
+      language, channelName: language.toUpperCase(),
+      flag: languageFlag(language), author: name, content,
+      messageId: '',
+    });
+  };
+  publish(result.language, result.original);
+  for (const [language, text] of Object.entries(result.translations || {})) {
+    if (settings.targetLanguages.includes(language)) publish(language, text);
+  }
+  logEvent('overlay_publication_completed', {
+    runId: session.testRunId, guildId: session.guild.id, speakerId: userId,
+    durationMs: Date.now() - started,
+  });
+}
+
+function enqueueDiscordDelivery(session, payload) {
+  if (session.discordDeliveryBlocked || session.discordPending >= 100) {
+    logEvent('discord_delivery_skipped', {
+      runId: session.testRunId, guildId: session.guild.id,
+      speakerId: payload.userId,
+      reason: session.discordDeliveryBlocked ? 'previous delivery timed out' : 'queue full',
+    });
+    return;
+  }
+  session.discordPending++;
+  session.discordTail = session.discordTail.then(async () => {
+    if (sessions.get(session.guild.id) !== session || session.discordDeliveryBlocked) return;
+    const started = Date.now();
+    let timer;
+    try {
+      await Promise.race([
+        deliverDiscord(session, payload),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            session.discordDeliveryBlocked = true;
+            reject(new Error('Discord delivery exceeded 15000 ms; suspended for this voice session'));
+          }, 15000);
+        }),
+      ]);
+      logEvent('discord_delivery_completed', {
+        runId: session.testRunId, guildId: session.guild.id,
+        speakerId: payload.userId, durationMs: Date.now() - started,
+      });
+    } catch (error) {
+      logEvent('discord_delivery_failed', {
+        runId: session.testRunId, guildId: session.guild.id,
+        speakerId: payload.userId, durationMs: Date.now() - started,
+        error: String(error.message || error).slice(0, 300),
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  }).catch(error => console.error('Discord publication queue:', error)).finally(() => {
+    session.discordPending--;
+  });
+}
+
+async function deliverDiscord(session, { name, turn, settings, result }) {
     const sourceLanguage = result.language;
     const translations = result.translations ?? {};
     const sourceChannelId = sourceLanguage
       && getLanguageChannelId(session.guild.id, sourceLanguage);
 
-    let sourceMessageId = '';
-    if (sourceChannelId) {
+    if (sourceChannelId && !session.discordDeliveryBlocked) {
       const sourceChannel = await getGuildTextChannel(session.guild, sourceChannelId);
       if (sourceChannel) {
-        const sentMessage = await appendTurnMessage(
+        await appendTurnMessage(
           turn,
           `source:${sourceLanguage}:${sourceChannelId}`,
           sourceChannel,
           `**${languageFlag(sourceLanguage)} ${escapeMarkdown(name)}:** `,
           escapeMarkdown(result.original),
         );
-        sourceMessageId = sentMessage?.id || '';
       }
     }
 
-    broadcastOverlayMessage({
-      language: sourceLanguage,
-      channelName: sourceLanguage.toUpperCase(),
-      flag: languageFlag(sourceLanguage),
-      author: name,
-      content: result.original,
-      messageId: sourceMessageId,
-    });
-
     for (const [targetLanguage, translatedText] of Object.entries(translations)) {
+      if (session.discordDeliveryBlocked || sessions.get(session.guild.id) !== session) return;
       if (!translatedText) continue;
       if (!settings.targetLanguages.includes(targetLanguage)) continue;
 
       const targetChannelId = getLanguageChannelId(session.guild.id, targetLanguage);
-      let targetMessageId = '';
       if (targetChannelId) {
         const targetChannel = await getGuildTextChannel(session.guild, targetChannelId);
         if (targetChannel) {
-          const sentMessage = await appendTurnMessage(
+          await appendTurnMessage(
             turn,
             `target:${targetLanguage}:${targetChannelId}`,
             targetChannel,
             `**${languageFlag(targetLanguage)} ${escapeMarkdown(name)}:** `,
             escapeMarkdown(translatedText),
           );
-          targetMessageId = sentMessage?.id || '';
         }
       }
 
-      broadcastOverlayMessage({
-        language: targetLanguage,
-        channelName: targetLanguage.toUpperCase(),
-        flag: languageFlag(targetLanguage),
-        author: name,
-        content: translatedText,
-        messageId: targetMessageId,
-      });
     }
 
-    if (settings.liveChannelId) {
+    if (settings.liveChannelId && !session.discordDeliveryBlocked && sessions.get(session.guild.id) === session) {
       const liveChannel = await getGuildTextChannel(session.guild, settings.liveChannelId);
       if (liveChannel) {
         turn.liveOriginal = turn.liveOriginal
@@ -1722,17 +1784,8 @@ async function handleUtterance(session, userId, pcm, turn, previousOutput, relea
         );
       }
     }
-  } finally {
-    logEvent('utterance_processing_finished', {
-      runId: session.testRunId,
-      guildId: session.guild.id,
-      speakerId: userId,
-      totalDurationMs: Date.now() - utteranceStartedAt,
-    });
-    // Failed or empty requests must not block later chunks in the output queue.
-    releaseOutput();
-  }
 }
+
 // ------------------------------------------------------ audio test control ---
 
 function startAudioTestControl() {
@@ -1782,7 +1835,10 @@ function startAudioTestControl() {
           runId: session.testRunId,
           activeSpeakers: session.active.size,
           queuedSpeakers: session.speakerQueues.size,
-          pendingJobs: session.pendingJobs,
+          pendingJobs: session.pendingJobs + session.outputPending + session.discordPending,
+          outputPending: session.outputPending,
+          discordPending: session.discordPending,
+          discordDeliveryBlocked: session.discordDeliveryBlocked,
           runningJobs: session.runningJobs,
           waitingJobs: session.workQueue.length,
         } : { ok: true, joined: false });
