@@ -162,6 +162,9 @@ def build_translator(name: str) -> Translator:
         return NoTranslator()
     if name == "google":
         return GoogleTranslator()
+    if name == "marian":
+        from marian_translator import MarianTranslator
+        return MarianTranslator()
     if name == "openai":
         return OpenAICompatTranslator()
-    raise ValueError(f"Unknown TRANSLATOR '{name}'. Use none, google or openai.")
+    raise ValueError(f"Unknown TRANSLATOR '{name}'. Use none, google, marian or openai.")
