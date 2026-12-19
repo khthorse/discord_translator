@@ -287,6 +287,13 @@ def process(
         "language": lang,
         "original": text,
         "translations": translations,
+        "timings": {
+            "queueMs": round(queue_wait * 1000, 2),
+            "sttMs": round((stt_duration - correction_duration) * 1000, 2),
+            "correctionMs": round(correction_duration * 1000, 2),
+            "translationMs": round((t2 - t1) * 1000, 2),
+            "totalMs": round((t2 - t0) * 1000, 2),
+        },
     }
 
 
