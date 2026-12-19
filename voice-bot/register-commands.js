@@ -68,6 +68,13 @@ function addLanguageGroup(command, groupName, description, actionDescriptions) {
 
 const commands = [
   new SlashCommandBuilder()
+    .setName('logs')
+    .setDescription('Privately download recent translator diagnostic logs')
+    .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
+    .addIntegerOption(option => option.setName('hours').setDescription('Hours of recent logs (default 24)').setMinValue(1).setMaxValue(24))
+    .setContexts(InteractionContextType.Guild),
+
+  new SlashCommandBuilder()
     .setName('join')
     .setDescription('Join your voice channel and listen for speech')
     .setContexts(InteractionContextType.Guild),
