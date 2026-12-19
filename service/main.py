@@ -80,6 +80,7 @@ model = WhisperModel(
     WHISPER_MODEL,
     device=WHISPER_DEVICE,
     compute_type=WHISPER_COMPUTE,
+    cpu_threads=max(0, int(os.getenv('WHISPER_CPU_THREADS', '0'))),
 )
 
 translator = build_translator(os.getenv("TRANSLATOR", "none"))
